@@ -198,7 +198,7 @@ function gc_foot(array $options = []): void
     }
     ?>
 <?php if (gc_user() !== null) { ?>
-<div class="gc_upload_widget" id="gcUploadWidget" data-upload-widget data-upload-uid="<?= (int) (gc_user()['id'] ?? 0) ?>" data-upload-version="<?= gc_h(GC_ASSET_VERSION) ?>" hidden>
+<div class="gc_upload_widget" id="gcUploadWidget" data-upload-widget data-upload-kind="storage" data-upload-uid="<?= (int) (gc_user()['id'] ?? 0) ?>" data-upload-version="<?= gc_h(GC_ASSET_VERSION) ?>" hidden>
     <button type="button" class="gc_upload_widget_toggle" data-upload-toggle aria-expanded="false" aria-label="Очередь загрузки">
         <span class="loader" aria-hidden="true"></span>
         <span class="gc_upload_widget_badge" data-upload-badge hidden>0</span>
@@ -232,6 +232,40 @@ function gc_foot(array $options = []): void
             <a class="gc_btn gc_btn--primary gc_btn--sm" data-upload-refresh hidden href="#">Обновить</a>
         </div>
         <a class="gc_upload_widget_log" data-upload-log href="#" hidden>Скачать журнал загрузки</a>
+    </section>
+</div>
+<div class="gc_upload_widget gc_upload_widget--transfer" id="gcTransferWidget" data-upload-widget data-upload-kind="transfer" data-upload-uid="<?= (int) (gc_user()['id'] ?? 0) ?>" data-upload-version="<?= gc_h(GC_ASSET_VERSION) ?>" hidden>
+    <button type="button" class="gc_upload_widget_toggle" data-upload-toggle aria-expanded="false" aria-label="Очередь передачи">
+        <span class="loader" aria-hidden="true"></span>
+        <span class="gc_upload_widget_badge" data-upload-badge hidden>0</span>
+    </button>
+    <section class="gc_upload_widget_panel" aria-label="Очередь передачи">
+        <header class="gc_upload_widget_head">
+            <div>
+                <span class="gc_upload_widget_eyebrow">Трансфер</span>
+                <strong data-upload-title>Загрузка</strong>
+            </div>
+            <button type="button" class="gc_iconbtn" data-upload-close aria-label="Свернуть">
+                <span class="gc_ico gc_ico--close"></span>
+            </button>
+        </header>
+        <div class="gc_upload_widget_current">
+            <span data-upload-current>Подготовка…</span>
+            <span data-upload-file-percent>0%</span>
+        </div>
+        <div class="gc_upload_widget_bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-upload-widget-bar>
+            <span data-upload-widget-fill></span>
+        </div>
+        <div class="gc_upload_widget_meta">
+            <span data-upload-widget-percent>0%</span>
+            <span data-upload-widget-size></span>
+        </div>
+        <p class="gc_upload_widget_note" data-upload-widget-note>Файлы уходят в отдельную очередь. Можно свернуть: загрузка продолжится.</p>
+        <ul class="gc_upload_widget_list" data-upload-widget-list></ul>
+        <div class="gc_upload_widget_actions">
+            <button type="button" class="gc_btn gc_btn--outline gc_btn--sm" data-upload-retry hidden>Повторить</button>
+            <button type="button" class="gc_btn gc_btn--outline gc_btn--sm" data-upload-clear hidden>Очистить</button>
+        </div>
     </section>
 </div>
 <?php } ?>

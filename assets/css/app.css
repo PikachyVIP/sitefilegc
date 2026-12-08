@@ -2965,7 +2965,9 @@ dialog.gc_preview_modal { width: min(980px, calc(100vw - 24px)); }
 .gc_modal_tag_x:hover { background: rgba(0, 0, 0, .5); }
 .gc_modal_form { display: flex; align-items: flex-end; gap: 10px; margin-top: 16px; }
 .gc_modal_form .gc_field { flex: 1; margin: 0; }
-.gc_modal_form--stack { display: flex; flex-direction: column; align-items: stretch; }
+.gc_modal_form--stack { display: flex; flex-direction: column; align-items: stretch; gap: 12px; }
+.gc_modal_form--stack .gc_field { flex: 0 0 auto; }
+.gc_modal_form--stack .gc_btn { align-self: stretch; }
 .gc_delete_choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 6px; }
 .gc_delete_choice {
     display: grid;
@@ -3020,6 +3022,8 @@ dialog.gc_preview_modal { width: min(980px, calc(100vw - 24px)); }
 }
 
 .gc_upload_widget[hidden] { display: none; }
+
+.gc_upload_widget--transfer.has-storage { right: 100px; }
 
 .gc_upload_widget_toggle {
     position: relative;
@@ -3263,6 +3267,7 @@ dialog.gc_preview_modal { width: min(980px, calc(100vw - 24px)); }
 
 @media (max-width: 680px) {
     .gc_upload_widget { right: 14px; bottom: 14px; width: 56px; height: 56px; }
+    .gc_upload_widget--transfer.has-storage { right: 82px; }
     .gc_upload_widget_toggle { width: 56px; height: 56px; }
     .gc_upload_widget .loader { width: 40px; height: 40px; }
     .gc_upload_widget_panel { right: 0; bottom: 68px; }

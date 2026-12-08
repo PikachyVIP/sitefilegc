@@ -146,6 +146,348 @@
         return (value >= 10 ? Math.round(value) : value.toFixed(1).replace('.', ',')) + ' ' + units[index];
     }
 
+    /* ---------- transfer upload queue (separate from storage) ---------- */
+
+    function initTransferUploader() {
+        var widget = $('[data-upload-widget][data-upload-kind="transfer"]');
+        var input = $('[data-transfer-input]');
+        if (!widget || !input || !window.XMLHttpRequest || !window.FormData) return;
+        var form = input.closest('form');
+        if (!form) return;
+
+        var toggle = widget.querySelector('[data-upload-toggle]');
+        var close = widget.querySelector('[data-upload-close]');
+        var badge = widget.querySelector('[data-upload-badge]');
+        var titleEl = widget.querySelector('[data-upload-title]');
+        var currentEl = widget.querySelector('[data-upload-current]');
+        var filePercentEl = widget.querySelector('[data-upload-file-percent]');
+        var bar = widget.querySelector('[data-upload-widget-bar]');
+        var fill = widget.querySelector('[data-upload-widget-fill]');
+        var percentEl = widget.querySelector('[data-upload-widget-percent]');
+        var sizeEl = widget.querySelector('[data-upload-widget-size]');
+        var noteEl = widget.querySelector('[data-upload-widget-note]');
+        var list = widget.querySelector('[data-upload-widget-list]');
+        var retry = widget.querySelector('[data-upload-retry]');
+        var clear = widget.querySelector('[data-upload-clear]');
+        var csrfInput = form.querySelector('input[name="csrf"]');
+        var ttlInput = form.querySelector('input[name="ttl"]:checked');
+        var noteInput = form.querySelector('textarea[name="note"]');
+        var chunk = 32 * 1024 * 1024;
+        var maxFile = 20 * 1024 * 1024 * 1024;
+        var queue = [];
+        var active = null;
+        var processing = false;
+        var currentXhr = null;
+        var failed = false;
+
+        function csrf() { return csrfInput ? csrfInput.value : ''; }
+        function parse(text) { try { return JSON.parse(text); } catch (error) { return null; } }
+        function human(bytes) {
+            var units = ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ'];
+            var value = Number(bytes) || 0;
+            var index = 0;
+            while (value >= 1024 && index < units.length - 1) { value /= 1024; index++; }
+            return (value >= 10 ? Math.round(value) : value.toFixed(1).replace('.', ',')) + ' ' + units[index];
+        }
+        function b64(text) {
+            var bytes = new TextEncoder().encode(text);
+            var binary = '';
+            for (var i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+            return btoa(binary);
+        }
+        function totalBytes() { return queue.reduce(function (sum, item) { return sum + item.size; }, 0); }
+        function doneBytes() {
+            return queue.reduce(function (sum, item) {
+                if (item.state === 'done') return sum + item.size;
+                return sum + Math.min(item.size, item.loaded || 0);
+            }, 0);
+        }
+        function panel(open) {
+            widget.classList.toggle('is-open', open);
+            if (toggle) toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+        }
+        function setState(state) {
+            widget.classList.remove('is-progress', 'is-error', 'is-done', 'is-idle');
+            widget.classList.add('is-' + state);
+        }
+        function syncOffset() {
+            var storage = $('[data-upload-widget][data-upload-kind="storage"]');
+            var visible = storage && !storage.hidden && !storage.hasAttribute('hidden');
+            widget.classList.toggle('has-storage', !!visible);
+        }
+        var storageWidget = $('[data-upload-widget][data-upload-kind="storage"]');
+        if (storageWidget && window.MutationObserver) {
+            new MutationObserver(syncOffset).observe(storageWidget, { attributes: true, attributeFilter: ['hidden'] });
+        }
+        function render() {
+            if (badge) {
+                var pending = queue.filter(function (item) { return item.state !== 'done'; }).length;
+                badge.textContent = String(pending);
+                badge.hidden = pending === 0;
+            }
+            if (list) {
+                list.innerHTML = '';
+                queue.forEach(function (item) {
+                    var li = document.createElement('li');
+                    li.className = 'is-' + item.state;
+                    var name = document.createElement('span');
+                    name.className = 'gc_upload_item_name';
+                    name.textContent = item.name;
+                    var state = document.createElement('span');
+                    state.className = 'gc_upload_item_state';
+                    state.textContent = item.state === 'done' ? 'готово' : (item.state === 'error' ? 'ошибка' : (item.state === 'active' ? 'загрузка' : 'в очереди'));
+                    li.appendChild(name);
+                    li.appendChild(state);
+                    list.appendChild(li);
+                });
+            }
+            var total = totalBytes();
+            var loaded = doneBytes();
+            var percent = total ? Math.min(100, Math.round(loaded / total * 100)) : 0;
+            if (fill) fill.style.width = percent + '%';
+            if (bar) bar.setAttribute('aria-valuenow', String(percent));
+            if (percentEl) percentEl.textContent = percent + '%';
+            if (sizeEl) sizeEl.textContent = human(loaded) + ' из ' + human(total);
+            if (active) {
+                if (currentEl) currentEl.textContent = active.name;
+                if (filePercentEl) filePercentEl.textContent = Math.min(100, Math.round((active.loaded || 0) / active.size * 100)) + '%';
+            }
+            if (clear) clear.hidden = queue.length === 0;
+            if (retry) retry.hidden = !failed;
+        }
+
+        function status(item) {
+            return fetch('upload_chunk.php?id=' + encodeURIComponent(item.id), {
+                method: 'GET', credentials: 'same-origin', headers: { 'X-GC-CSRF': csrf() }
+            }).then(function (response) {
+                if (response.status === 404) return null;
+                return response.json().catch(function () { return null; }).then(function (payload) {
+                    if (!response.ok) throw new Error(payload && payload.error ? payload.error : 'Сервер не отдал состояние загрузки.');
+                    return payload;
+                });
+            });
+        }
+
+        function send(item, blob) {
+            return new Promise(function (resolve, reject) {
+                var xhr = new XMLHttpRequest();
+                currentXhr = xhr;
+                xhr.open('POST', 'upload_chunk.php?id=' + encodeURIComponent(item.id), true);
+                xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+                xhr.setRequestHeader('X-GC-CSRF', csrf());
+                xhr.setRequestHeader('X-GC-OFFSET', String(item.offset));
+                xhr.setRequestHeader('X-GC-TOTAL', String(item.size));
+                xhr.setRequestHeader('X-GC-META', b64(JSON.stringify({
+                    name: item.name,
+                    path: item.path,
+                    size: item.size
+                })));
+                xhr.timeout = 600000;
+                xhr.upload.addEventListener('progress', function (event) {
+                    if (!event.lengthComputable) return;
+                    item.loaded = item.offset + event.loaded;
+                    if (active === item) render();
+                });
+                xhr.addEventListener('load', function () {
+                    currentXhr = null;
+                    var payload = parse(xhr.responseText);
+                    if (xhr.status === 409 && payload && typeof payload.offset === 'number') {
+                        resolve({ conflict: true, offset: payload.offset });
+                        return;
+                    }
+                    if (xhr.status >= 200 && xhr.status < 300 && payload && payload.ok) {
+                        resolve(payload);
+                        return;
+                    }
+                    var error = new Error(payload && payload.error ? payload.error : 'Сервер отклонил часть файла.');
+                    error.status = xhr.status;
+                    reject(error);
+                });
+                xhr.addEventListener('error', function () { currentXhr = null; reject(new Error('Сеть недоступна.')); });
+                xhr.addEventListener('abort', function () { currentXhr = null; reject(new Error('Загрузка отменена.')); });
+                xhr.addEventListener('timeout', function () { currentXhr = null; reject(new Error('Сервер не ответил.')); });
+                xhr.send(blob);
+            });
+        }
+
+        function upload(item) {
+            item.state = 'active';
+            active = item;
+            item.offset = 0;
+            item.loaded = 0;
+            setState('progress');
+            render();
+
+            return status(item).then(function (payload) {
+                if (payload && payload.done) {
+                    item.offset = item.size;
+                    item.loaded = item.size;
+                    return payload;
+                }
+                if (payload && typeof payload.offset === 'number') {
+                    item.offset = payload.offset;
+                    item.loaded = payload.offset;
+                }
+                function next() {
+                    if (item.offset >= item.size) return Promise.resolve({ done: true });
+                    var blob = item.file.slice(item.offset, Math.min(item.size, item.offset + chunk));
+                    return send(item, blob).then(function (result) {
+                        if (result.conflict) {
+                            item.offset = result.offset;
+                            item.loaded = result.offset;
+                            return next();
+                        }
+                        item.offset = typeof result.offset === 'number' ? result.offset : item.offset + blob.size;
+                        item.loaded = item.offset;
+                        if (result.done) return result;
+                        return next();
+                    });
+                }
+                return next();
+            }).then(function () {
+                item.state = 'staged';
+                item.loaded = item.size;
+                item.stagedId = item.id;
+                active = null;
+                render();
+            }).catch(function (error) {
+                item.state = 'error';
+                item.error = error.message || 'Ошибка загрузки';
+                active = null;
+                failed = true;
+                setState('error');
+                if (noteEl) noteEl.textContent = item.error;
+                render();
+                throw error;
+            });
+        }
+
+        function commit() {
+            var data = new FormData();
+            var ids = queue.filter(function (item) { return item.stagedId; });
+            if (ids.length === 0) return Promise.reject(new Error('Нет загруженных файлов.'));
+            data.append('action', 'upload_staged');
+            data.append('csrf', csrf());
+            data.append('ttl', ttlInput ? ttlInput.value : '24');
+            data.append('note', noteInput ? noteInput.value : '');
+            ids.forEach(function (item) { data.append('staged_upload[]', item.stagedId); });
+            setState('progress');
+            if (noteEl) noteEl.textContent = 'Создаю ссылки…';
+            return fetch('transfer.php', {
+                method: 'POST', body: data, credentials: 'same-origin',
+                headers: { 'X-Requested-With': 'XMLHttpRequest' }
+            }).then(function (response) {
+                return response.json().catch(function () { return null; }).then(function (payload) {
+                    if (!response.ok || !payload || !payload.ok) {
+                        throw new Error(payload && payload.error ? payload.error : 'Не удалось создать передачу.');
+                    }
+                    if (payload.redirect) {
+                        setState('done');
+                        queue.forEach(function (item) { item.state = 'done'; });
+                        render();
+                        window.location.href = payload.redirect;
+                    }
+                    return payload;
+                });
+            }).catch(function (error) {
+                failed = true;
+                setState('error');
+                if (noteEl) noteEl.textContent = error.message;
+                render();
+                throw error;
+            });
+        }
+
+        function process() {
+            if (processing) return;
+            processing = true;
+            failed = false;
+            setWidgetVisible();
+            if (noteEl) noteEl.textContent = 'Загрузка идёт в фоне. Можно свернуть виджет.';
+            (function step() {
+                var item = queue.find(function (row) { return row.state === 'queued' || row.state === 'staged' && !row.stagedId; });
+                if (!item) {
+                    return commit().then(function () {
+                        processing = false;
+                    }).catch(function () {
+                        processing = false;
+                    });
+                }
+                upload(item).then(step).catch(function () {
+                    processing = false;
+                });
+            })();
+        }
+
+        function enqueue(files) {
+            if (!files || !files.length) return;
+            Array.prototype.forEach.call(files, function (file) {
+                if (file.size <= 0) return;
+                if (file.size > maxFile) {
+                    if (noteEl) noteEl.textContent = file.name + ' больше 20 ГБ.';
+                    return;
+                }
+                queue.push({
+                    id: (window.crypto && window.crypto.randomUUID ? window.crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2)).replace(/-/g, ''),
+                    file: file,
+                    name: file.name,
+                    path: file.webkitRelativePath || file.name,
+                    size: file.size,
+                    offset: 0,
+                    loaded: 0,
+                    state: 'queued'
+                });
+            });
+            if (queue.length === 0) return;
+            if (titleEl) titleEl.textContent = 'Очередь передачи';
+            if (currentEl && !active) currentEl.textContent = 'Подготовка…';
+            setState('progress');
+            panel(true);
+            render();
+            process();
+        }
+
+        function setWidgetVisible() {
+            widget.hidden = false;
+            syncOffset();
+        }
+
+        input.addEventListener('change', function () {
+            enqueue(Array.prototype.slice.call(input.files || []));
+            input.value = '';
+        });
+        form.addEventListener('submit', function (event) {
+            if (queue.length > 0 || (input.files && input.files.length > 0)) {
+                event.preventDefault();
+                enqueue(Array.prototype.slice.call(input.files || []));
+                input.value = '';
+            }
+        });
+        if (toggle) toggle.addEventListener('click', function () { panel(!widget.classList.contains('is-open')); });
+        if (close) close.addEventListener('click', function () { panel(false); });
+        if (clear) clear.addEventListener('click', function () {
+            if (currentXhr) currentXhr.abort();
+            queue = [];
+            active = null;
+            processing = false;
+            failed = false;
+            panel(false);
+            widget.hidden = true;
+            render();
+        });
+        if (retry) retry.addEventListener('click', function () {
+            if (processing) return;
+            queue.forEach(function (item) {
+                if (item.state === 'error') { item.state = 'queued'; item.offset = 0; item.loaded = 0; }
+            });
+            failed = false;
+            render();
+            process();
+        });
+        window.addEventListener('resize', syncOffset);
+        syncOffset();
+    }
+
     function initDrops() {
         $$('.gc_drop').forEach(function (drop) {
             var form = drop.closest('form');
@@ -298,6 +640,7 @@
                             return { file: file, path: file.name };
                         }));
                         render();
+                        input.dispatchEvent(new Event('change', { bubbles: true }));
                     }
                     return;
                 }
@@ -305,8 +648,10 @@
                     var items = groups.reduce(function (all, group) { return all.concat(group); }, []);
                     if (!items.length) return;
                     var hasFolder = items.some(function (item) { return item.path.indexOf('/') !== -1; });
-                    setFiles(hasFolder && dirInput ? dirInput : input, items);
+                    var target = hasFolder && dirInput ? dirInput : input;
+                    setFiles(target, items);
                     render();
+                    target.dispatchEvent(new Event('change', { bubbles: true }));
                 });
             });
         });
@@ -728,6 +1073,34 @@
                 if (!idInput) return;
                 idInput.value = button.getAttribute('data-folder-delete') || '';
                 if (nameNode) nameNode.textContent = button.getAttribute('data-folder-delete-name') || 'Папка';
+                dialog.showModal();
+            });
+        });
+    }
+
+    /* ---------- file to temporary transfer ---------- */
+
+    function initFileTransferDialog() {
+        var dialog = document.getElementById('gcFileTransferDialog');
+        if (!dialog) return;
+        var idInput = dialog.querySelector('[data-file-transfer-id]');
+        var nameNode = dialog.querySelector('[data-file-transfer-name]');
+
+        function closeDialog() {
+            if (dialog.open) dialog.close();
+        }
+
+        dialog.addEventListener('click', function (event) {
+            if (event.target === dialog) closeDialog();
+        });
+        dialog.querySelectorAll('[data-close-dialog]').forEach(function (button) {
+            button.addEventListener('click', closeDialog);
+        });
+        $$('[data-file-transfer]').forEach(function (button) {
+            button.addEventListener('click', function () {
+                if (!idInput) return;
+                idInput.value = button.getAttribute('data-file-transfer') || '';
+                if (nameNode) nameNode.textContent = button.getAttribute('data-file-name') || 'файл';
                 dialog.showModal();
             });
         });
@@ -1948,8 +2321,10 @@
         initFileDrag();
         initTagDialogs();
         initFolderDeleteDialog();
+        initFileTransferDialog();
         initPreviewDialog();
         initUploadManager();
+        initTransferUploader();
     }
 
     if (document.readyState === 'loading') {

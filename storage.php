@@ -1615,6 +1615,11 @@ gc_head('Хранилище', 'storage');
                             <?php } ?>
                             <?php if ($canDownload) { ?>
                             <a class="gc_iconbtn" href="download.php?id=<?= $fileId ?>" title="Скачать" aria-label="Скачать"><span class="gc_ico gc_ico--download"></span></a>
+                            <button type="button" class="gc_iconbtn" title="Сделать трансфер" aria-label="Сделать трансфер"
+                                    data-file-transfer="<?= $fileId ?>"
+                                    data-file-name="<?= gc_h($file['original_name']) ?>">
+                                <span class="gc_ico gc_ico--clock"></span>
+                            </button>
                             <?php } ?>
                             <?php if ($canManageFile) { ?>
                             <button type="button" class="gc_iconbtn" title="Теги файла" aria-label="Теги файла"
@@ -1730,6 +1735,11 @@ gc_head('Хранилище', 'storage');
                             <a class="gc_iconbtn" href="download.php?id=<?= $fileId ?>" title="Скачать" aria-label="Скачать">
                                 <span class="gc_ico gc_ico--download"></span>
                             </a>
+                            <button type="button" class="gc_iconbtn" title="Сделать трансфер" aria-label="Сделать трансфер"
+                                    data-file-transfer="<?= $fileId ?>"
+                                    data-file-name="<?= gc_h($file['original_name']) ?>">
+                                <span class="gc_ico gc_ico--clock"></span>
+                            </button>
                             <?php } else { ?>
                             <span class="gc_iconbtn" title="Скачивание недоступно" aria-label="Скачивание недоступно">
                                 <span class="gc_ico gc_ico--permission"></span>
@@ -1982,6 +1992,41 @@ gc_head('Хранилище', 'storage');
             <div class="gc_modal_actions">
                 <button type="button" class="gc_btn gc_btn--ghost" data-close-dialog>Отмена</button>
             </div>
+        </div>
+    </dialog>
+
+    <dialog class="gc_modal" id="gcFileTransferDialog">
+        <div class="gc_modal_panel">
+            <div class="gc_modal_head">
+                <div>
+                    <span class="gc_modal_eyebrow">Трансфер</span>
+                    <h2>Временная ссылка</h2>
+                </div>
+                <button type="button" class="gc_iconbtn" data-close-dialog title="Закрыть" aria-label="Закрыть">
+                    <span class="gc_ico gc_ico--close"></span>
+                </button>
+            </div>
+            <p class="gc_modal_lead">Файл «<b data-file-transfer-name></b>» будет доступен по временной ссылке без входа на сайт.</p>
+            <form method="post" action="transfer.php" class="gc_modal_form gc_modal_form--stack">
+                <?= gc_csrf_field() ?>
+                <input type="hidden" name="action" value="from_file">
+                <input type="hidden" name="file_id" value="" data-file-transfer-id>
+                <div class="gc_field">
+                    <span class="gc_label">Сколько хранить</span>
+                    <div class="gc_seg">
+                        <label><input type="radio" name="ttl" value="1"><span>1 час</span></label>
+                        <label><input type="radio" name="ttl" value="24" checked><span>24 часа</span></label>
+                        <label><input type="radio" name="ttl" value="168"><span>7 дней</span></label>
+                    </div>
+                </div>
+                <div class="gc_field">
+                    <label class="gc_label" for="fileTransferNote">Заметка <span class="gc_muted">(необязательно)</span></label>
+                    <textarea class="gc_textarea" id="fileTransferNote" name="note" maxlength="500" rows="3" placeholder="Для кого файл"></textarea>
+                </div>
+                <button type="submit" class="gc_btn gc_btn--primary">
+                    <span class="gc_ico gc_ico--link"></span> Создать ссылку
+                </button>
+            </form>
         </div>
     </dialog>
 

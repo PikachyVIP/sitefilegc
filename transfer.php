@@ -27,6 +27,66 @@ function gc_transfer_purge(PDO $pdo, string $dir): void
 
 gc_transfer_purge($pdo, $uploadDir);
 
+/**
+ * Moves/copies an uploaded or staged file into uploads/ and creates the
+ * transfer row. Returns the public token. The caller keeps access checks.
+ */
+function gc_transfer_store(PDO $pdo, string $source, string $original, int $uid, int $ttl, string $note, string $mode = 'move'): string
+{
+    $original = gc_safe_upload_name($original);
+    $stored = bin2hex(random_bytes(16));
+    $destination = __DIR__ . '/uploads/' . $stored;
+
+    if ($mode === 'upload') {
+        $placed = move_uploaded_file($source, $destination);
+    } elseif ($mode === 'link') {
+        $placed = @link($source, $destination) || @copy($source, $destination);
+    } else {
+        $placed = @rename($source, $destination);
+    }
+    if (!$placed) {
+        throw new RuntimeException('Не удалось сохранить файл на сервере.');
+    }
+
+    $size = (int) filesize($destination);
+    if ($size <= 0) {
+        @unlink($destination);
+        throw new RuntimeException('Файл пустой.');
+    }
+
+    $shareToken = bin2hex(random_bytes(16));
+    try {
+        $statement = $pdo->prepare(
+            'INSERT INTO transfers (token, filename, original_name, mime_type, file_size, uploader_id, note, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, now() + (CAST(? AS integer) * interval \'1 hour\'))'
+        );
+        $statement->execute([
+            $shareToken,
+            $stored,
+            $original,
+            gc_mime_type($destination),
+            $size,
+            $uid,
+            $note,
+            $ttl,
+        ]);
+    } catch (Throwable $exception) {
+        @unlink($destination);
+        throw $exception;
+    }
+
+    return $shareToken;
+}
+
+function gc_transfer_json(array $payload, int $status = 200): void
+{
+    http_response_code($status);
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
+    echo json_encode($payload, JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
 $token = isset($_GET['t']) && is_string($_GET['t']) ? strtolower(trim($_GET['t'])) : '';
 $isNew = isset($_GET['new']) && $_GET['new'] === '1';
 
@@ -53,58 +113,162 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             gc_redirect('transfer.php');
         }
 
-        if ((int) $file['error'] !== UPLOAD_ERR_OK) {
-            gc_flash('error', gc_upload_error((int) $file['error']));
-            gc_redirect('transfer.php');
-        }
-
-        $max = gc_max_upload();
-        if ($max > 0 && (int) $file['size'] > $max) {
-            gc_flash('error', 'Файл больше допустимого размера ' . gc_size($max) . '.');
-            gc_redirect('transfer.php');
-        }
-
-        if (!is_uploaded_file((string) $file['tmp_name'])) {
-            gc_flash('error', 'Загрузка не подтверждена сервером.');
-            gc_redirect('transfer.php');
-        }
-
         if (!gc_ensure_data_dir($uploadDir)) {
             gc_flash('error', 'Папка uploads недоступна для записи.');
             gc_redirect('transfer.php');
         }
 
-        $original = gc_safe_upload_name((string) $file['name']);
-        $stored = bin2hex(random_bytes(16));
-        $path = $uploadDir . '/' . $stored;
+        $names = is_array($file['name']) ? array_values($file['name']) : [$file['name']];
+        $tmpNames = is_array($file['tmp_name']) ? array_values($file['tmp_name']) : [$file['tmp_name']];
+        $errors = is_array($file['error']) ? array_values($file['error']) : [$file['error']];
+        $sizes = is_array($file['size']) ? array_values($file['size']) : [$file['size']];
 
-        if (!move_uploaded_file((string) $file['tmp_name'], $path)) {
-            gc_flash('error', 'Не удалось сохранить файл на сервере.');
-            gc_redirect('transfer.php');
+        $tokens = [];
+        $problems = [];
+        $max = gc_max_upload();
+        foreach ($names as $index => $name) {
+            $error = (int) ($errors[$index] ?? UPLOAD_ERR_NO_FILE);
+            $tmp = (string) ($tmpNames[$index] ?? '');
+            $size = (int) ($sizes[$index] ?? 0);
+
+            if ($error === UPLOAD_ERR_NO_FILE) {
+                continue;
+            }
+            if ($error !== UPLOAD_ERR_OK) {
+                $problems[] = gc_upload_error($error);
+                continue;
+            }
+            if ($max > 0 && $size > $max) {
+                $problems[] = 'Файл больше допустимого размера ' . gc_size($max) . '.';
+                continue;
+            }
+            if (!is_uploaded_file($tmp)) {
+                $problems[] = 'Загрузка не подтверждена сервером.';
+                continue;
+            }
+
+            try {
+                $tokens[] = gc_transfer_store($pdo, $tmp, (string) $name, (int) $user['id'], $ttl, $note, 'upload');
+            } catch (Throwable $exception) {
+                $problems[] = 'Не удалось создать передачу. Попробуйте ещё раз.';
+            }
         }
 
-        $shareToken = bin2hex(random_bytes(16));
-        $mime = gc_mime_type($path);
+        if ($tokens === []) {
+            gc_flash('error', $problems !== [] ? $problems[0] : 'Файл не выбран.');
+            gc_redirect('transfer.php');
+        }
+        if ($problems !== []) {
+            gc_flash('error', 'Не всё загружено: ' . $problems[0]);
+        }
+
+        gc_redirect('transfer.php?t=' . $tokens[0] . '&new=1');
+    }
+
+    if ($action === 'upload_staged') {
+        $rawIds = $_POST['staged_upload'] ?? [];
+        if (is_string($rawIds)) {
+            $rawIds = [$rawIds];
+        }
+        $ids = is_array($rawIds)
+            ? array_values(array_filter($rawIds, static fn ($value): bool => is_string($value) && $value !== ''))
+            : [];
+        if ($ids === []) {
+            gc_transfer_json(['ok' => false, 'error' => 'Файлы не выбраны.'], 400);
+        }
+
+        $ttl = isset($_POST['ttl']) ? (int) $_POST['ttl'] : 24;
+        if (!in_array($ttl, [1, 24, 168], true)) {
+            $ttl = 24;
+        }
+        $note = isset($_POST['note']) && is_string($_POST['note']) ? trim($_POST['note']) : '';
+        if (gc_strlen($note) > 500) {
+            $note = gc_cut($note, 0, 500);
+        }
+
+        $stageDir = $uploadDir . '/.staging';
+        $tokens = [];
+        $errors = [];
+        $max = gc_max_upload();
+        foreach ($ids as $stagedId) {
+            if (!preg_match('/^[a-f0-9]{32}$/', $stagedId)) {
+                $errors[] = 'Некорректный идентификатор загрузки.';
+                continue;
+            }
+            $stagePath = $stageDir . '/' . $stagedId . '.bin';
+            $stageMetaPath = $stageDir . '/' . $stagedId . '.json';
+            $rawMeta = is_file($stageMetaPath) ? @file_get_contents($stageMetaPath) : false;
+            $meta = is_string($rawMeta) ? json_decode($rawMeta, true) : null;
+            if (!is_array($meta) || (int) ($meta['uid'] ?? 0) !== (int) $user['id'] || !is_file($stagePath)) {
+                $errors[] = 'Загрузка не найдена или принадлежит другому пользователю.';
+                continue;
+            }
+            $size = (int) filesize($stagePath);
+            if ($size <= 0) {
+                $errors[] = 'Временный файл пустой.';
+                continue;
+            }
+            if ($max > 0 && $size > $max) {
+                $errors[] = 'Файл больше допустимого размера ' . gc_size($max) . '.';
+                continue;
+            }
+            try {
+                $tokens[] = gc_transfer_store($pdo, $stagePath, (string) ($meta['name'] ?? 'file'), (int) $user['id'], $ttl, $note);
+                @unlink($stageMetaPath);
+            } catch (Throwable $exception) {
+                $errors[] = 'Не удалось создать передачу.';
+            }
+        }
+
+        if ($tokens === []) {
+            gc_transfer_json(['ok' => false, 'error' => $errors[0] ?? 'Не удалось создать передачу.'], 400);
+        }
+
+        gc_transfer_json([
+            'ok' => true,
+            'uploaded' => count($tokens),
+            'tokens' => $tokens,
+            'redirect' => 'transfer.php?t=' . $tokens[0] . '&new=1',
+            'errors' => $errors,
+        ]);
+    }
+
+    if ($action === 'from_file') {
+        $fileId = isset($_POST['file_id']) ? (int) $_POST['file_id'] : 0;
+        $ttl = isset($_POST['ttl']) ? (int) $_POST['ttl'] : 24;
+        if (!in_array($ttl, [1, 24, 168], true)) {
+            $ttl = 24;
+        }
+        $note = isset($_POST['note']) && is_string($_POST['note']) ? trim($_POST['note']) : '';
+        if (gc_strlen($note) > 500) {
+            $note = gc_cut($note, 0, 500);
+        }
+
+        $statement = $pdo->prepare(
+            'SELECT f.*, COALESCE(fo.is_personal, FALSE) AS is_personal, fo.created_by AS folder_owner'
+            . ' FROM files f LEFT JOIN folders fo ON fo.id = f.folder_id WHERE f.id = ?'
+        );
+        $statement->execute([$fileId]);
+        $file = $statement->fetch();
+        $returnFolder = is_array($file) ? (int) ($file['folder_id'] ?? 0) : 0;
+
+        if (!$file || !gc_file_readable($pdo, $file, (int) $user['id'])) {
+            gc_flash('error', 'Файл не найден или недоступен.');
+            gc_redirect(gc_storage_link($returnFolder));
+        }
+
+        $source = realpath($uploadDir . '/' . (string) $file['filename']);
+        $root = realpath($uploadDir);
+        if ($source === false || $root === false || !is_file($source) || !str_starts_with($source, $root . DIRECTORY_SEPARATOR)) {
+            gc_flash('error', 'Файл отсутствует на диске.');
+            gc_redirect(gc_storage_link($returnFolder));
+        }
 
         try {
-            $statement = $pdo->prepare(
-                'INSERT INTO transfers (token, filename, original_name, mime_type, file_size, uploader_id, note, expires_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, now() + (CAST(? AS integer) * interval \'1 hour\'))'
-            );
-            $statement->execute([
-                $shareToken,
-                $stored,
-                $original,
-                $mime,
-                (int) $file['size'],
-                (int) $user['id'],
-                $note,
-                $ttl,
-            ]);
+            $shareToken = gc_transfer_store($pdo, $source, (string) $file['original_name'], (int) $user['id'], $ttl, $note, 'link');
         } catch (Throwable $exception) {
-            @unlink($path);
-            gc_flash('error', 'Не удалось создать передачу. Попробуйте ещё раз.');
-            gc_redirect('transfer.php');
+            gc_flash('error', 'Не удалось создать передачу из файла.');
+            gc_redirect(gc_storage_link($returnFolder));
         }
 
         gc_redirect('transfer.php?t=' . $shareToken . '&new=1');
@@ -288,16 +452,16 @@ gc_head('Трансфер', 'transfer');
                 <p>Загрузите файл и получите ссылку. Открыть её и скачать файл сможет любой — вход на сайт не требуется.</p>
             </div>
 
-            <form method="post" action="transfer.php" enctype="multipart/form-data">
+            <form method="post" action="transfer.php" enctype="multipart/form-data" data-transfer-form>
                 <?= gc_csrf_field() ?>
                 <input type="hidden" name="action" value="upload">
 
                 <label class="gc_drop" for="file">
-                    <input type="file" id="file" name="file" required>
+                    <input type="file" id="file" name="file[]" data-transfer-input multiple>
                     <span class="gc_drop_icon gc_ico gc_ico--upload" aria-hidden="true"></span>
-                    <strong>Перетащите файл или выберите</strong>
+                    <strong>Перетащите файлы или выберите</strong>
                     <span class="gc_drop_file" data-drop-name></span>
-                    <small class="gc_drop_hint" data-drop-hint>Любой файл до <?= gc_h(gc_size(gc_max_upload())) ?></small>
+                    <small class="gc_drop_hint" data-drop-hint>Можно несколько · до <?= gc_h(gc_size(gc_max_upload())) ?> каждый</small>
                 </label>
 
                 <div class="gc_field gc_field--space">
